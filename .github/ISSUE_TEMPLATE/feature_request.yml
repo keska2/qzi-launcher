@@ -1,0 +1,10 @@
+name: Idea
+description: Suggest something for QZI Launcher
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like, and what would it help with?
+    validations:
+      required: true

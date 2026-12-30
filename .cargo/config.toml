@@ -1,0 +1,3 @@
+# Linker GNU psuje biblioteki importu z llvm-dlltool (program pada przy starcie); rust-lld je obsluguje.
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld"
