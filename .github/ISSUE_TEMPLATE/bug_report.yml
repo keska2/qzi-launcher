@@ -1,0 +1,48 @@
+name: Bug report
+description: Something in QZI Launcher does not work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Issues are public. Remove e-mail addresses, private server addresses and sign-in tokens before you post.
+  - type: input
+    id: version
+    attributes:
+      label: Launcher version
+      description: Shown in Settings > About
+      placeholder: 1.0.0
+    validations:
+      required: true
+  - type: dropdown
+    id: windows
+    attributes:
+      label: Windows
+      options: [Windows 11, Windows 10]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to repeat it
+      placeholder: |
+        1. Open ...
+        2. Click ...
+    validations:
+      required: true
+  - type: input
+    id: profile
+    attributes:
+      label: Minecraft version and loader
+      description: Only if the problem is about a profile or the game
+      placeholder: 1.21.11, Fabric
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log or crash report
+      render: text

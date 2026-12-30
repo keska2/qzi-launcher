@@ -1,0 +1,6 @@
+# Installers belong in Releases, not in the repository
+*.exe
+*.zip
+/target/
+/dist/
+.env
