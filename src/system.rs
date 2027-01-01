@@ -59,6 +59,17 @@ pub fn memory() -> (u64, u64) {
     }
 }
 
+/// Memory in MB that Windows can still promise to programs, including the page file.
+pub fn commit_left() -> u64 {
+    // SAFETY: see memory().
+    unsafe {
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        GlobalMemoryStatusEx(&mut m);
+        m.ullAvailPageFile >> 20
+    }
+}
+
 pub fn total_ram_mb() -> u64 {
     memory().0
 }

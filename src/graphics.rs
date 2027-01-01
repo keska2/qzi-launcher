@@ -1,7 +1,7 @@
 //! How Minecraft renders, per profile: its own renderer, optimized OpenGL (Sodium) or Vulkan.
 //!
-//! Older versions get Vulkan from VulkanMod. Newer ones have a Vulkan renderer of their own, which is only an option in
-//! `options.txt`. Nothing here influences how the launcher window is drawn; see `render.rs`.
+//! Older versions get Vulkan from VulkanMod, which replaces Sodium. Since 26.2 Minecraft has a Vulkan renderer of its own,
+//! chosen in `options.txt`, and Sodium 0.9 and newer draws with either one. Nothing here influences how the launcher window is drawn; see `render.rs`.
 
 use crate::{
     Res,
@@ -123,7 +123,9 @@ pub fn plan(id: &str) -> Res<Value> {
     // What the profile uses right now, looking at the real files and not only at the last choice.
     let options = std::fs::read_to_string(store::game_dir(id)?.join("options.txt")).unwrap_or_default();
     let chosen = options.lines().find_map(|l| l.strip_prefix("preferredGraphicsBackend:")).unwrap_or("").trim_matches('"').to_string();
-    let current = if on(&[VULKAN]) || (native == Some(true) && chosen == "vulkan") {
+    // Since 26.4 the game takes Vulkan when nothing else was chosen.
+    let by_itself = ["", "default"].contains(&chosen.as_str()) && natural(mc, "26.4").is_ge() && level >= 102;
+    let current = if on(&[VULKAN]) || (native == Some(true) && (chosen == "vulkan" || by_itself)) {
         "vulkan"
     } else if on(&["sodium", "embeddium", "rubidium"]) || (native == Some(true) && chosen == "opengl") {
         "opengl"
@@ -144,8 +146,8 @@ pub fn plan(id: &str) -> Res<Value> {
     match native {
         Some(true) => {
             notes.push(format!("Minecraft {mc} has its own Vulkan renderer. It is switched on in the game options and needs no mod."));
-            if on(REPLACES_RENDERER) {
-                notes.push("Installed rendering mods were made for OpenGL and may not support it yet.".into());
+            if on(&["iris"]) {
+                notes.push("Some shader packs may not work with Vulkan yet. Go back to OpenGL if the picture looks wrong.".into());
             }
         }
         None => problems.push("This Minecraft version may have its own Vulkan renderer. Start or install the profile once, so the launcher can check.".into()),
@@ -163,10 +165,7 @@ pub fn plan(id: &str) -> Res<Value> {
             }
         }
     }
-    vulkan["problems"] = json!(problems);
-    vulkan["notes"] = json!(notes);
-
-    let mut opengl = json!({"key": "opengl", "title": "Optimized OpenGL", "problems": [], "notes": [], "install": [], "disable": names(with_dependents(&all, |m| is(m, &[VULKAN])))});
+    let mut opengl = json!({"key": "opengl", "title": "OpenGL", "problems": [], "notes": [], "install": [], "disable": names(with_dependents(&all, |m| is(m, &[VULKAN])))});
     let mut sodium = None;
     for slug in ["sodium", "embeddium"] {
         if sodium.is_none()
@@ -178,6 +177,15 @@ pub fn plan(id: &str) -> Res<Value> {
             }
         }
     }
+    if native == Some(true) && sodium == Some("sodium") {
+        notes.push("Sodium draws with Vulkan too, so it stays active.".into());
+        vulkan["install"] = opengl["install"].clone();
+        vulkan["renderer"] = json!("sodium");
+    } else if native == Some(false) {
+        vulkan["renderer"] = json!(VULKAN);
+    }
+    vulkan["problems"] = json!(problems);
+    vulkan["notes"] = json!(notes);
     if sodium.is_none() && native == Some(true) {
         opengl["notes"] = json!(["There is no Sodium for this version yet, so Minecraft's own OpenGL renderer is used."]);
     } else if sodium.is_none() {
@@ -218,9 +226,8 @@ fn switch(t: &Task, id: &str, choice: &str) -> Res<Value> {
     if choice != "custom" {
         // Mods that were only turned off for the previous renderer come back.
         let back: Vec<String> = list(&before["renderer"]["disabled"]).iter().filter_map(|f| f.as_str().map(String::from)).filter(|f| !off.contains(f)).collect();
-        if choice == "opengl" && o["renderer"].is_string() || choice == "vulkan" && !native {
+        if let Some(slug) = o["renderer"].as_str() {
             let (_, all) = self::installed(id)?;
-            let slug = if choice == "vulkan" { VULKAN } else { o["renderer"].as_str().unwrap_or("sodium") };
             let r = (|| -> Res<()> {
                 match all.iter().find(|m| is(m, &[slug])) {
                     Some(m) => mods::set_enabled(id, &[text(m, "file")?.to_string()], true)?,

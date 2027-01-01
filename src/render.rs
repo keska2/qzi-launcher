@@ -172,7 +172,9 @@ fn pick(wanted: &str, vulkan_ok: bool, failed: &[&str]) -> &'static str {
     let chain: &[&str] = match wanted {
         "software" => &["software"],
         "d3d11" => &["d3d11", "software"],
-        _ => &["vulkan", "d3d11", "software"],
+        "vulkan" => &["vulkan", "d3d11", "software"],
+        // Chromium hands frames to Windows (DirectComposition) only with Direct3D 11. With Vulkan every frame is copied.
+        _ => &["d3d11", "vulkan", "software"],
     };
     chain.iter().find(|b| (**b != "vulkan" || vulkan_ok) && !failed.contains(b)).map_or("software", |b| match *b {
         "vulkan" => "vulkan",
@@ -309,7 +311,9 @@ mod tests {
 
     #[test]
     fn falls_back_in_order() {
-        assert_eq!(pick("auto", true, &[]), "vulkan");
+        assert_eq!(pick("auto", true, &[]), "d3d11");
+        assert_eq!(pick("auto", true, &["d3d11"]), "vulkan");
+        assert_eq!(pick("vulkan", true, &[]), "vulkan");
         assert_eq!(pick("auto", false, &[]), "d3d11");
         assert_eq!(pick("vulkan", true, &["vulkan"]), "d3d11");
         assert_eq!(pick("vulkan", true, &["vulkan", "d3d11"]), "software");

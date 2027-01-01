@@ -3,6 +3,7 @@
 #![recursion_limit = "256"] // for the long list of default settings
 
 mod auth;
+mod badge;
 mod content;
 mod diag;
 mod discord;
@@ -13,11 +14,13 @@ mod mods;
 mod net;
 mod packs;
 mod perf;
+mod ready;
 mod release;
 mod render;
 mod servers;
 mod store;
 mod system;
+mod tune;
 mod util;
 
 use serde_json::{Value, json};
@@ -116,8 +119,14 @@ fn main() {
         }
     };
     thread::spawn(system::background);
+    // Signing in takes several requests. Done now, Play does not have to wait for them.
+    thread::spawn(|| {
+        thread::sleep(std::time::Duration::from_millis(1500));
+        auth::session().ok();
+    });
     discord::apply(&store::settings());
     thread::spawn(discord::run);
+    thread::spawn(ready::run);
     // A backend that shows nothing at all is replaced without the user having to do anything.
     thread::spawn(|| {
         thread::sleep(std::time::Duration::from_secs(30));
@@ -125,6 +134,7 @@ fn main() {
             window_event("restart.failed");
         }
     });
+    let mut maximized = window.is_maximized();
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         match event {
@@ -133,8 +143,12 @@ fn main() {
                 *flow = ControlFlow::Exit;
             }
             Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
-                if let Some(v) = &view {
-                    v.evaluate_script(&format!("window.QZI&&QZI.event('maximized',{})", window.is_maximized())).ok();
+                // Dragging an edge sends this for every pixel.
+                if window.is_maximized() != maximized
+                    && let Some(v) = &view
+                {
+                    maximized = !maximized;
+                    v.evaluate_script(&format!("window.QZI&&QZI.event('maximized',{maximized})")).ok();
                 }
             }
             Event::UserEvent(Msg::Script(s)) => {
@@ -182,6 +196,7 @@ fn main() {
                             return;
                         }
                         view = create_view(&window, &mut context, &args).ok();
+                        maximized = false; // the new page has to be told again
                         window.set_visible(true);
                     }
                     if reopen {
@@ -382,6 +397,7 @@ fn dispatch(cmd: &str, a: &Value) -> Res<Value> {
         "running" => game::running(),
         "join" => discord::join(),
         "console" => game::console(id),
+        "console.leave" => game::leave_console(),
         "console.clear" => game::clear_console(id),
         "logs" => diag::logs(id)?,
         "log.read" => diag::read_log(id, s("file"))?,
@@ -405,6 +421,7 @@ fn dispatch(cmd: &str, a: &Value) -> Res<Value> {
         "files" => mods::files(id, s("kind"))?,
         "renderer.plan" => graphics::plan(id)?,
         "renderer.apply" => graphics::apply(id, s("choice"))?,
+        "crowd" => tune::crowd(id, a["on"] == true)?,
         "renderer.revert" => graphics::revert_now(id)?,
         "boost.plan" => mods::boost_plan(id, s("preset"))?,
         "boost.apply" => mods::boost_apply(id, s("preset"), strings("slugs"), a["options"] == true)?,
@@ -519,6 +536,67 @@ mod tests {
     fn interface_cannot_read_other_files() {
         for bad in ["/profile/../x.png", "/profile/a/profile.json", "/screenshot/a/..\\..\\x.png", "/skin/library.json", "/etc", "/profile/a/b/c.png"] {
             assert!(local_file(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// Starts QZI_ID with different Java arguments and closes it again. Opens real game windows, takes about 4 minutes.
+    #[test]
+    #[ignore]
+    fn starts() {
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE};
+        unsafe extern "system" fn close(w: windows_sys::Win32::Foundation::HWND, pid: isize) -> i32 {
+            let (mut p, mut n) = (0u32, [0u16; 16]);
+            unsafe {
+                GetWindowThreadProcessId(w, &mut p);
+                let l = GetClassNameW(w, n.as_mut_ptr(), 16).max(0) as usize;
+                if p as isize == pid && String::from_utf16_lossy(&n[..l]) == "GLFW30" {
+                    PostMessageW(w, WM_CLOSE, 0, 0);
+                }
+            }
+            1
+        }
+        let id = std::env::var("QZI_ID").unwrap();
+        let rounds = std::env::var("QZI_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(5);
+        let sets: [(&str, Vec<String>); 2] = [("icons", vec![]), ("no icons", vec!["-Dqzi.off".into()])];
+        let t = Instant::now();
+        let read = ready::warm(&id);
+        println!("read ahead: {} MB in {:.1} s", read >> 20, t.elapsed().as_secs_f32());
+        for (round, n) in [0, 0, 1, 1, 0].into_iter().take(rounds).enumerate() {
+            let (name, args) = &sets[n];
+            *game::EXTRA.lock().unwrap() = args.clone();
+            let t = Instant::now();
+            net::wait(dispatch("launch", &json!({"id": id})).unwrap().as_u64().unwrap()).unwrap();
+            let process = t.elapsed().as_secs_f32();
+            let find = |what: &str| util::list(&game::console(&id)).iter().filter_map(|l| l["t"].as_str()).find(|l| l.contains(what)).map(Into::<String>::into);
+            while find("Sound engine started").is_none() && game::is_running(&id) && t.elapsed().as_secs() < 150 {
+                thread::sleep(Duration::from_millis(50));
+            }
+            let sound = t.elapsed().as_secs_f32();
+            // The icons are looked up 15 seconds after the game collected its files.
+            thread::sleep(Duration::from_secs(20));
+            println!("{}{name}: process {process:.1} s, sound engine {sound:.1} s, alive {}, {}", if round == 0 { "(first, does not count) " } else { "" }, game::is_running(&id), find("Game took").unwrap_or_default());
+            for l in util::list(&game::console(&id)).iter().filter_map(|l| l["t"].as_str()).filter(|l| l.contains("[cds") || l.contains("[QZI]") || l.contains("SharedArchive")).take(5) {
+                println!("  {l}");
+            }
+            let fine = n == 1 || find("[QZI] Icons are ready").is_some();
+            let c = Instant::now();
+            for n in 0..1200 {
+                if n % 100 == 0 {
+                    for pid in game::pids() {
+                        unsafe { EnumWindows(Some(close), pid as isize) };
+                    }
+                }
+                if !game::is_running(&id) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            println!("  closed after {:.1} s, still running: {}", c.elapsed().as_secs_f32(), game::is_running(&id));
+            assert!(fine, "no icons");
+            if game::is_running(&id) || sound > 140.0 {
+                break;
+            }
         }
     }
 

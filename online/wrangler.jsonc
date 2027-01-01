@@ -1,0 +1,7 @@
+{
+  "name": "qzi-online",
+  "main": "src/index.js",
+  "compatibility_date": "2026-10-01",
+  "durable_objects": { "bindings": [{ "name": "ONLINE", "class_name": "Online" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Online"] }]
+}

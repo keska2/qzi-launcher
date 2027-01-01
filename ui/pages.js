@@ -11,6 +11,38 @@ const modText = p => p.loader === 'vanilla' ? '' : plural(p.modCount, 'mod')
 const favorite = p => call('profile.edit', { id: p.id, patch: { favorite: !p.favorite } })
 const reloadProfiles = debounce(async () => { S.profiles = await call('profiles') || S.profiles; fire('profiles.new') }, 120)
 
+// A button that starts a download shows the progress itself. The value is the task, or 0 until the backend has answered.
+const jobs = new Map(), STARTING = { state: 'running', total: 0, fileTotal: 0 }
+const jobOf = key => { const id = jobs.get(key); return id === 0 ? STARTING : S.tasks.get(id) }
+const jobText = t => t.state === 'queued' ? 'Waiting' : t.state === 'paused' ? 'Paused' : t.total ? `Downloading ${Math.floor(pct(t))}%` : 'Downloading'
+/** Everything with the class `job` has a `sync` function. One pass per frame, however many tasks report. */
+const syncJobs = (() => { let q = 0; return () => { q ||= requestAnimationFrame(() => { q = 0; document.querySelectorAll('.job').forEach(e => e.sync()) }) } })()
+on('tasks', syncJobs, true); on('profiles.new', syncJobs, true); on('running.new', syncJobs, true)
+/** Starts a task and connects it with the buttons that use one of these keys. */
+async function track(keys, cmd, args) {
+  const put = v => { keys.forEach(k => v === undefined ? jobs.delete(k) : jobs.set(k, v)); syncJobs() }
+  put(0)
+  const id = await call(cmd, args)
+  put(typeof id === 'number' ? id : undefined)
+  return id
+}
+/** Options: icon, cls, doneText (empty: the button can be used again), has() for things that are already there. */
+function jobBtn(key, label, run, { icon = 'down', cls = 'primary', doneText = 'Installed', has } = {}) {
+  const b = h('button.job'), busy = () => { const t = jobOf(key); return t && active(t) ? t : null }
+  let shown
+  b.sync = () => {
+    const t = busy(), ok = !t && doneText && (jobOf(key)?.state === 'done' || has?.()), text = t ? jobText(t) : ok ? doneText : label
+    b.style.setProperty('--p', t ? pct(t) + '%' : '0%')
+    if (shown === text) return
+    shown = text
+    b.className = `btn job ${t ? 'busy' : ok ? '' : cls}`
+    fill(b, ico(ok ? 'check' : t ? 'down' : icon, 18), h('span', text))
+  }
+  b.onclick = e => { e.stopPropagation(); busy() ? go('downloads') : run(e) }
+  b.sync()
+  return b
+}
+
 async function launch(p, server, safe) {
   if (!S.accounts.active) {
     const v = await new Promise(ok => {
@@ -30,13 +62,18 @@ const toModrinth = async p => { if (await call('to.modrinth', { id: p.id })) toa
 
 function playBtn(id, big) {
   const b = h('button.play' + (big ? '.big' : ''))
+  let shown
   const draw = () => {
     const p = profile(id)
     if (!p) return
-    const t = taskOf(id), r = running(id)
-    b.className = 'play' + (big ? ' big' : '') + (t ? ' busy' : '') + (r ? ' on' : '')
+    const t = taskOf(id), r = running(id), text = t ? (t.state === 'queued' ? 'Waiting' : t.held ? 'Paused' : t.total ? (big ? 'Downloading ' : '') + Math.floor(pct(t)) + '%' : big ? t.step || 'Preparing' : 'Starting') : r ? 'Stop' : 'Play'
     b.style.setProperty('--p', t ? pct(t) + '%' : '0%')
-    fill(b, t ? null : ico(r ? 'stop' : 'play', big ? 24 : 18), h('span', t ? (t.state === 'queued' ? 'Waiting' : t.held ? 'Paused' : t.total ? `${Math.floor(pct(t))}%` : big ? t.step || 'Preparing' : '…') : r ? 'Stop' : 'Play'))
+    // Tasks report four times a second; the button is built again only when it changes.
+    const key = [text, !!t, !!r, p.name].join('|')
+    if (key === shown) return
+    shown = key
+    b.className = 'play' + (big ? ' big' : '') + (t ? ' busy' : '') + (r ? ' on' : '')
+    fill(b, t ? null : ico(r ? 'stop' : 'play', big ? 24 : 18), h('span', text))
     b.setAttribute('aria-label', `${t ? 'Preparing' : r ? 'Stop' : 'Play'} ${p.name}`)
   }
   b.onclick = async e => {
@@ -168,7 +205,7 @@ function newProfile() {
 }
 async function applyPreset(id, preset) {
   const plan = await call('boost.plan', { id, preset })
-  if (plan) call('boost.apply', { id, preset, slugs: plan.items.filter(i => i.selected).map(i => i.slug), options: true })
+  if (plan) track([`boost:${id}`], 'boost.apply', { id, preset, slugs: plan.items.filter(i => i.selected).map(i => i.slug), options: true })
 }
 
 // ── Home ───────────────────────────────────────────────────────────────────
@@ -210,7 +247,7 @@ pages.home = () => {
     news: () => later(() => rpc('news'), l => h('div.news', l.slice(0, 4).map(n => h('button', { onclick: () => openUrl(n.url) }, pic(n.image, 'shot', () => h('span.shot')), h('b', n.title), h('small', date(n.date))))), h('div.news', loading(4, 'skel.tall'))),
     announcements: () => later(updateCheck, u => {
       if (u.error) return h('p.dim', `Updates could not be checked. ${u.error}`)
-      return [u.available && h('div.line', h('div', h('b', `Version ${u.version} is available`), h('small', u.notes || '')), btn('Update', installUpdate, 'down', 'primary')), (u.announcements || []).map(a => h('div.note', h('b', a.title), h('p', a.text), h('small', a.date ? date(a.date) : ''))), h('div.line', h('div', h('b', `QZI Launcher ${S.version}`), h('small', u.available ? '' : 'See what is included in this version.')), btn("What's new", changelog))]
+      return [u.available && h('div.line', h('div', h('b', `Version ${u.version} is available`), h('small', u.notes || '')), jobBtn('launcher', 'Update', installUpdate, { doneText: '' })), (u.announcements || []).map(a => h('div.note', h('b', a.title), h('p', a.text), h('small', a.date ? date(a.date) : ''))), h('div.line', h('div', h('b', `QZI Launcher ${S.version}`), h('small', u.available ? '' : 'See what is included in this version.')), btn("What's new", changelog))]
     }, loading(2)),
     system: () => later(systemInfo, s => h('dl.facts', [['Processor', s.cpu], ['Graphics', s.gpu], ['Memory', `${Math.round(s.ram / 1024)} GB, ${(s.free / 1024).toFixed(1)} GB free`], ['System', s.os], ['Java', s.java.length ? [...new Set(s.java.map(j => +j.version.replace(/^1\./, '').split(/[._]/)[0]))].sort((a, b) => a - b).join(', ') : 'Installed automatically']].map(([k, v]) => [h('dt', k), h('dd', v)])), loading(3))
   }
@@ -238,7 +275,12 @@ function customizeHome() {
 const changelog = () => go('changelog')
 async function installUpdate() {
   const u = await updateCheck()
-  if (u.available && await ask(`Update to ${u.version}?`, 'The installer is downloaded and verified. Then the launcher closes, updates and opens again. Your profiles, worlds, mods and settings stay as they are.', 'Update')) call('update.install')
+  if (!u.available || jobOf('launcher') && active(jobOf('launcher'))) return
+  if (!await ask(`Update to ${u.version}?`, 'The installer is downloaded and verified. Then the launcher closes, updates and opens again. Your profiles, worlds, mods and settings stay as they are.', 'Update')) return
+  const line = h('p.job'), note = toast(`Downloading QZI Launcher ${u.version}. The launcher restarts by itself.`, 'info', null, true)
+  line.sync = () => { const t = jobOf('launcher'); if (t && active(t)) line.textContent = `QZI Launcher ${u.version}: ${jobText(t)}. The launcher restarts by itself.`; else if (t) note.close() }
+  note.e.querySelector('p').replaceWith(line)
+  if (await track(['launcher'], 'update.install') === undefined) note.close()
 }
 
 // ── Servers and screenshots ────────────────────────────────
@@ -328,11 +370,12 @@ pages.profile = (id, tab = 'mods') => {
   const p = profile(id)
   if (!p) return empty('library', 'This profile no longer exists', '', btn('Go to Library', () => go('library')))
   const top = h('div.phead')
+  let shown
   const drawTop = () => {
-    const p = profile(id)
-    if (p) fill(top, banner(p), iconBtn('back', 'Back', goBack, 'back'), h('div.in', profileIcon(p, 'pic.xl'), h('div', h('h1', p.name), h('p', [version(p), modText(p), duration(p.playtime) + ' played', p.collection].filter(Boolean).join('  ·  '))), h('div.acts', play, iconBtn('folder', 'Open folder', () => call('open.folder', { id }), 'large'), iconBtn('dots', 'More', e => profileMenu(p, e.currentTarget), 'large'))))
+    const p = profile(id), key = p && JSON.stringify([p.name, p.mc, p.loader, p.icon, p.banner, p.modCount, p.playtime, p.collection])
+    if (p && key !== shown) shown = key, fill(top, banner(p), iconBtn('back', 'Back', goBack, 'back'), h('div.in', profileIcon(p, 'pic.xl'), h('div', h('h1', p.name), h('p', [version(p), modText(p), duration(p.playtime) + ' played', p.collection].filter(Boolean).join('  ·  ')), h('div.rends', renderer, crowd)), h('div.acts', play, iconBtn('folder', 'Open folder', () => call('open.folder', { id }), 'large'), iconBtn('dots', 'More', e => profileMenu(p, e.currentTarget), 'large'))))
   }
-  const play = playBtn(id, true)
+  const play = playBtn(id, true), renderer = rendererSwitch(id), crowd = crowdSwitch(id)
   drawTop()
   on('profiles.new', () => { if (!profile(id)) return show(['library']); drawTop() })
   const tabs = [['mods', 'Mods', p.updates?.length], ['boost', 'QZI Boost'], ['resourcepack', 'Resource packs'], ['shader', 'Shaders'], ['worlds', 'Worlds'], ['gallery', 'Screenshots'], ['console', 'Console'], ['diagnostics', 'Diagnostics'], ['backups', 'Backups'], ['settings', 'Settings']]
@@ -354,7 +397,7 @@ function modsTab(id) {
     const u = upd(m.file)
     return h('div.mod' + (m.enabled ? '' : '.off'), h('input', { type: 'checkbox', checked: picked.has(m.file), 'aria-label': `Select ${m.name}`, onchange: e => { e.target.checked ? picked.add(m.file) : picked.delete(m.file); drawBar() } }), contentIcon(m),
       h('div.nm', h('button.link', { onclick: () => modInfo(m) }, m.name), h('small', m.description || m.file)), h('div.ver', h('span', m.version || ''), h('small', m.source ? cap(m.source).replace('forge', 'Forge') : 'Local file')),
-      u ? btn(u.to.length > 16 ? 'Update' : `Update to ${u.to}`, () => call('mods.update', { id, files: [m.file] }), 'up', 'small primary') : h('span'), toggle(m.enabled, v => act('mods.toggle', { files: [m.file], enabled: v }), `Enable ${m.name}`), iconBtn('dots', 'More', e => menu(e.currentTarget, [
+      u ? jobBtn(`update:${id}:${m.file}`, u.to.length > 16 ? 'Update' : `Update to ${u.to}`, () => track([`update:${id}:${m.file}`], 'mods.update', { id, files: [m.file] }), { icon: 'up', cls: 'small primary', doneText: '' }) : h('span'), toggle(m.enabled, v => act('mods.toggle', { files: [m.file], enabled: v }), `Enable ${m.name}`), iconBtn('dots', 'More', e => menu(e.currentTarget, [
         { label: 'Details', icon: 'info', run: () => modInfo(m) }, m.projectId && { label: 'Versions', icon: 'clock', run: () => go('project', m.source, m.projectId, 'versions', id) }, { label: 'Open configuration', icon: 'gear', run: () => call('mods.config', { id, modId: m.modId || '' }) },
         m.rollback && { label: `Return to ${m.rollback}`, icon: 'back', run: async () => { if (await ask(`Return to ${m.rollback}?`, `${m.name} is replaced by the version you had before. You can switch back the same way.`, 'Return')) act('mods.rollback', { file: m.file }, 'The older version is active again.') } },
         m.projectId && { label: favs().some(f => f.id === m.projectId) ? 'Remove from favorite mods' : 'Add to favorite mods', icon: 'heart', run: () => toggleSaved('favoriteMods', { source: m.source, id: m.projectId, title: m.name, icon: m.icon, kind: 'mod' }) }, '-', { label: 'Remove', icon: 'trash', danger: true, run: () => remove([m.file], m.name) }])))
@@ -377,7 +420,7 @@ function modsTab(id) {
     drawBar()
   }
   const drawBar = () => fill(actions, picked.size ? [h('span', `${picked.size} selected`), btn('Enable', () => act('mods.toggle', { files: files(), enabled: true })), btn('Disable', () => act('mods.toggle', { files: files(), enabled: false })), btn('Remove', () => remove(files()), 'trash', 'danger'), iconBtn('x', 'Clear selection', () => { picked.clear(); draw() })]
-    : [updates.length ? btn(`Update all (${updates.length})`, () => call('mods.update', { id, files: [] }), 'up', 'primary') : btn('Check for updates', async e => { const b = e.currentTarget; b.disabled = true; const u = await call('mods.updates', { id }); b.disabled = false; if (u) { updates = u; toast(u.length ? `${plural(u.length, 'update')} available.` : 'All mods are up to date.', 'ok'); draw() } }, 'refresh'), btn('Add files', async () => { const f = await call('pick', { mode: 'many', title: 'Add mods', label: 'Mods', ext: ['jar'] }); if (f?.length) act('mods.add', { kind: 'mod', paths: f }, `${plural(f.length, 'file')} added.`) }, 'plus'), btn('Browse mods', () => discoverFor(id, 'mod'), 'discover', updates.length ? '' : 'primary')])
+    : [updates.length ? jobBtn(`update:${id}`, `Update all (${updates.length})`, () => track([`update:${id}`, ...updates.map(u => `update:${id}:${u.file}`)], 'mods.update', { id, files: [] }), { icon: 'up', doneText: '' }) : btn('Check for updates', async e => { const b = e.currentTarget; b.disabled = true; const u = await call('mods.updates', { id }); b.disabled = false; if (u) { updates = u; toast(u.length ? `${plural(u.length, 'update')} available.` : 'All mods are up to date.', 'ok'); draw() } }, 'refresh'), btn('Add files', async () => { const f = await call('pick', { mode: 'many', title: 'Add mods', label: 'Mods', ext: ['jar'] }); if (f?.length) act('mods.add', { kind: 'mod', paths: f }, `${plural(f.length, 'file')} added.`) }, 'plus'), btn('Browse mods', () => discoverFor(id, 'mod'), 'discover', updates.length ? '' : 'primary')])
   const actions = h('div.acts'), none = h('div')
   const load = async () => { const v = await call('mods', { id }); if (v && list.isConnected) { data = v; updates = v.updates || []; draw() } }
   fill(bar, searchBox('', v => { q = v; draw() }, 'Search mods'), select([['all', 'All mods'], ['on', 'Enabled'], ['off', 'Disabled'], ['updates', 'With updates'], ['local', 'Local files'], ['deps', 'Dependencies']], filter, v => { filter = v; draw() }, 'Filter'), select([['name', 'Name'], ['added', 'Recently added'], ['size', 'Size']], sort, v => { sort = v; draw() }, 'Sort by'), actions)
@@ -406,10 +449,10 @@ function boostTab(id) {
     const usable = plan.items.filter(i => i.usable), other = plan.items.filter(i => !i.usable)
     const line = i => h('div.boost' + (i.usable ? '' : '.no'), h('em', i.area), h('div', h('b', i.name, i.experimental && h('span.tag', 'Experimental')), h('small', i.usable ? i.what : i.reason)), h('small', i.enabled ? 'Active' : i.installed ? 'Disabled' : i.version || ''), i.usable && preset !== 'vanilla' && toggle(i.selected, v => { v ? chosen.add(i.slug) : chosen.delete(i.slug) }, i.name))
     return [
-      h('div.apply', h('p', `Checked for Minecraft ${p.mc} on ${LOADERS[p.loader]}. ${plural(usable.length, 'optimization')} available, required libraries are added automatically.`), btn(preset === 'vanilla' ? 'Turn optimizations off' : 'Apply', async () => {
+      h('div.apply', h('p', `Checked for Minecraft ${p.mc} on ${LOADERS[p.loader]}. ${plural(usable.length, 'optimization')} available, required libraries are added automatically.`), jobBtn(`boost:${id}`, preset === 'vanilla' ? 'Turn optimizations off' : 'Apply', async () => {
         if (preset === 'vanilla' && !await ask('Turn all optimizations off?', 'The optimization mods are disabled, not deleted.', 'Turn off')) return
-        call('boost.apply', { id, preset, slugs: [...chosen], options })
-      }, 'bolt', 'primary large')),
+        track([`boost:${id}`], 'boost.apply', { id, preset, slugs: [...chosen], options })
+      }, { icon: 'bolt', cls: 'primary large', doneText: '' })),
       plan.options.length > 0 && h('section.card', row('Video settings for your computer', 'Writes these values to the Minecraft options of this profile. You can change them in the game.', toggle(options, v => { options = v }, 'Apply video settings')), h('div.opts', plan.options.map(o => h('span', h('small', o.label), h('b', o.shown))))),
       h('section.card', h('h2', 'Optimizations'), usable.map(line)),
       other.length > 0 && h('details.card', h('summary', `Not needed or not available (${other.length})`), other.map(line)),
@@ -458,6 +501,8 @@ function consoleTab(id) {
   rpc('logs', { id }).then(l => source.add(...l.slice(0, 40).map(x => [x.file, `${x.file.split('/')[1]} (${ago(x.at)})`])), () => {})
   const auto = h('button.chip', { 'aria-pressed': 'true', onclick: () => { follow = !follow; auto.setAttribute('aria-pressed', String(follow)); if (follow) list.bottom() } }, 'Auto-scroll')
   const pause = h('button.chip', { 'aria-pressed': 'false', onclick: () => { paused = !paused; pause.setAttribute('aria-pressed', String(paused)); paused ? draw(true) : load() } }, 'Pause')
+  // The output is sent only while a console is open. Another tab draws the page again, so look a moment later.
+  leaving.push(() => setTimeout(() => { if (!$('.term')) rpc('console.leave').catch(() => {}) }, 400))
   list.addEventListener('wheel', e => { if (e.deltaY < 0 && follow) auto.click() }, { passive: true })
   on('log', m => {
     if (m.id !== id || file || paused) return
@@ -627,10 +672,19 @@ function featured() {
 }
 function shelfCard(x) {
   const open = () => go('project', x.source, x.id, 'about', x.kind === 'modpack' ? '' : D.target, x.kind)
-  return h('article', { onclick: open }, pic(x.shot, 'shot', () => h('span.shot')), h('div.sbody', contentIcon(x), h('div', h('button.link', { onclick: e => { e.stopPropagation(); open() } }, x.title), h('small', x.blocked ? 'Conflicts with your renderer' : x.description)), h('button.ib', { title: `Install ${x.title}`, 'aria-label': `Install ${x.title}`, onclick: e => { e.stopPropagation(); install(x) } }, ico('down', 17))))
+  const key = jobKey(x), info = h('small.job'), get = h('button.ib', { title: `Install ${x.title}`, 'aria-label': `Install ${x.title}`, onclick: e => { e.stopPropagation(); install(x) } }, ico('down', 17))
+  info.sync = () => {
+    const t = jobOf(key), on = t && active(t), text = on ? jobText(t) : t?.state === 'done' ? 'Installed' : x.blocked ? 'Conflicts with your renderer' : x.description
+    if (info.textContent !== text) info.textContent = text
+    get.classList.toggle('ring', !!on)
+    get.disabled = !!on
+    get.style.setProperty('--v', on ? pct(t) / 100 : 0)
+  }
+  info.sync()
+  return h('article', { onclick: open }, pic(x.shot, 'shot', () => h('span.shot')), h('div.sbody', contentIcon(x), h('div', h('button.link', { onclick: e => { e.stopPropagation(); open() } }, x.title), info), get))
 }
 function savedPage() {
-  const part = (key, title, text, icon) => h('section.card', h('h2', title), S.settings[key].length ? [h('div.lines', S.settings[key].map(x => h('div.line', contentIcon(x), h('button.link', { onclick: () => go('project', x.source, x.id, 'about', D.target) }, x.title), btn('Install', () => install(x), 'down'), iconBtn('x', 'Remove', () => { toggleSaved(key, x); refresh() })))), h('div.acts', btn('Install all in a profile', () => {
+  const part = (key, title, text, icon) => h('section.card', h('h2', title), S.settings[key].length ? [h('div.lines', S.settings[key].map(x => h('div.line', contentIcon(x), h('button.link', { onclick: () => go('project', x.source, x.id, 'about', D.target) }, x.title), jobBtn(jobKey(x), 'Install', () => install(x), { cls: '' }), iconBtn('x', 'Remove', () => { toggleSaved(key, x); refresh() })))), h('div.acts', btn('Install all in a profile', () => {
     const l = S.settings[key].filter(x => x.kind !== 'modpack' && x.kind !== 'datapack')
     chooseProfile('Install in', S.profiles, p => l.forEach(x => call('install', { profile: p.id, source: x.source, project: x.id, kind: x.kind, title: x.title })))
   }, 'down', 'primary'))] : h('p.dim', text))
@@ -685,14 +739,16 @@ function browser(kind) {
   h('div.results', h('div.bar', searchBox(D.q, v => { D.q = v; restart() }, `Search ${{ modpack: 'modpacks', mod: 'mods', shader: 'shaders', resourcepack: 'resource packs', datapack: 'data packs' }[kind]}`), select(sorts, D.sort, v => { D.sort = v; restart() }, 'Sort by'), info), grid, sentinel))
 }
 function hit(x) {
-  const has = profile(D.target)?.content.some(c => c.projectId === x.id && c.source === x.source)
   return h('article.hit', { onclick: () => go('project', x.source, x.id, 'about', x.kind === 'modpack' ? '' : D.target, x.kind) }, contentIcon(x, 'pic.l'), h('div', h('h3', h('button.link', { onclick: e => { e.stopPropagation(); go('project', x.source, x.id, 'about', x.kind === 'modpack' ? '' : D.target, x.kind) } }, x.title), h('small', x.author && `by ${x.author}`)), h('p', x.description), h('div.tags', h('span', ico('down', 13), num(x.downloads)), x.updated && h('span', ico('clock', 13), ago(x.updated)), (x.categories || []).slice(0, 3).map(c => h('span', cap(c.replace(/-/g, ' ')))))),
-    x.shot && pic(x.shot, 'hshot', () => h('span')), x.blocked ? h('span.tag.no', { title: x.blocked }, 'Conflicts') : btn(has ? 'Installed' : 'Install', e => { e.stopPropagation(); install(x) }, has ? 'check' : 'down', has ? '' : 'primary'))
+    x.shot && pic(x.shot, 'hshot', () => h('span')), x.blocked ? h('span.tag.no', { title: x.blocked }, 'Conflicts') : jobBtn(jobKey(x), 'Install', () => install(x), { has: () => isInstalled(x) }))
 }
+const jobKey = (x, v, p = x.kind === 'modpack' ? null : profile(D.target)) => [p?.id || '', x.source, x.id, v?.id || ''].join(':')
+const isInstalled = x => x.kind !== 'modpack' && !!profile(D.target)?.content.some(c => c.projectId === x.id && c.source === x.source)
 /** Installs the newest matching version, or asks for the profile and world first. */
 function install(x, v) {
   const base = { source: x.source, project: x.id, kind: x.kind, title: x.title, version: v?.id }
-  const send = async (p, world) => { if (await call('install', { ...base, profile: p?.id, world })) toast(`${x.title} was added to the queue.`, 'info', { label: 'Downloads', run: () => go('downloads') }) }
+  // Buttons with and without a profile, for the project and for one version, all show this download.
+  const send = (p, world) => track([jobKey(x, null, p), jobKey(x, null, null), jobKey(x, v, p), jobKey(x, v, null)], 'install', { ...base, profile: p?.id, world })
   if (x.kind === 'modpack') return send()
   const into = async p => {
     if (v && x.kind === 'mod' && (!v.mc.includes(p.mc) || (v.loaders.length && !v.loaders.includes(p.loader) && !(p.loader === 'quilt' && v.loaders.includes('fabric'))))) return toast(`This version is not made for ${version(p)}.`, 'error')
@@ -725,7 +781,7 @@ pages.project = (source, id, tab = 'about', target = '', kindHint = '') => {
     const tabs = tabBar(names, tab, setTab)
     setTab(tab)
     const saved = key => { const b = h('button.ib.large', { onclick: () => { toggleSaved(key, x); mark() } }, ico(key === 'wishlist' ? 'mark' : 'heart', 18)), mark = () => { b.classList.toggle('lit', isSaved(key, x)); b.title = key === 'wishlist' ? 'Wishlist' : 'Favorite mod'; b.setAttribute('aria-label', b.title) }; mark(); return b }
-    return [h('div.projhead', iconBtn('back', 'Back', goBack, 'back'), contentIcon(x, 'pic.xl'), h('div', h('h1', x.title), h('p', x.description), x.distributable === false && h('p.bad', 'The author allows downloads only on the CurseForge website.')), h('div.acts', saved('wishlist'), x.kind === 'mod' && saved('favoriteMods'), btn(x.kind === 'modpack' ? 'Install as new profile' : p ? `Install to ${p.name}` : 'Install', () => install(x), 'down', 'primary large'))), tabs, body]
+    return [h('div.projhead', iconBtn('back', 'Back', goBack, 'back'), contentIcon(x, 'pic.xl'), h('div', h('h1', x.title), h('p', x.description), x.distributable === false && h('p.bad', 'The author allows downloads only on the CurseForge website.')), h('div.acts', saved('wishlist'), x.kind === 'mod' && saved('favoriteMods'), jobBtn(jobKey(x), x.kind === 'modpack' ? 'Install as new profile' : p ? `Install to ${p.name}` : 'Install', () => install(x), { cls: 'primary large' }))), tabs, body]
   })
 }
 function versionsView(x, p) {
@@ -733,7 +789,7 @@ function versionsView(x, p) {
   const load = () => fill(box, later(() => rpc('project.versions', { source: x.source, id: x.id, kind: x.kind, ...f }), l => {
     if (!l.length) return empty('clock', 'No version matches', 'Choose another Minecraft version or loader.')
     const have = p?.content.find(c => c.projectId === x.id)?.versionId
-    const list = vlist(60, v => h('div.vers', h('em.' + v.type, v.type[0].toUpperCase()), h('div', h('b', v.number || v.name), h('small', `${date(v.date)} · ${num(v.downloads)} downloads · ${size(v.file.size || 0)}`)), h('small', v.mc.slice(0, 4).join(', ') + (v.mc.length > 4 ? ` +${v.mc.length - 4}` : '')), h('small', v.loaders.map(l => LOADERS[l] || cap(l)).join(', ')), btn('Changelog', () => showChangelog(x, v)), v.id === have ? h('span.tag', 'Installed') : btn('Install', () => install(x, v), 'down', 'primary')), 'fillh')
+    const list = vlist(60, v => h('div.vers', h('em.' + v.type, v.type[0].toUpperCase()), h('div', h('b', v.number || v.name), h('small', `${date(v.date)} · ${num(v.downloads)} downloads · ${size(v.file.size || 0)}`)), h('small', v.mc.slice(0, 4).join(', ') + (v.mc.length > 4 ? ` +${v.mc.length - 4}` : '')), h('small', v.loaders.map(l => LOADERS[l] || cap(l)).join(', ')), btn('Changelog', () => showChangelog(x, v)), v.id === have ? h('span.tag', 'Installed') : jobBtn(jobKey(x, v), 'Install', () => install(x, v))), 'fillh')
     list.set(l)
     return list
   }))
@@ -880,6 +936,7 @@ pages.settings = (tab = 'general') => {
     game: () => [h('section.card', h('h2', 'Defaults for all profiles'), h('p.dim', 'Each profile can use its own values.'), row('Memory', 'Automatic picks a value for your computer', ramControl(s.ram, v => set({ ram: v }), 'Automatic')), row('Resolution', '', resolution(s.width, s.height, (width, height) => set({ width: width || 1280, height: height || 720 }))), t('fullscreen', 'Start in fullscreen', ''), row('Java', 'Automatic installs the version Minecraft needs', javaControl(s.javaPath, v => set({ javaPath: v }))), row('Java arguments', 'Extra arguments rarely improve performance', textControl(s.jvmArgs, v => set({ jvmArgs: v }), 'None')))],
     downloads: () => [h('section.card', h('h2', 'Speed'), row('Speed limit', 'In KB per second. 0 means unlimited.', h('input', { type: 'number', min: 0, value: s.speedLimit, 'aria-label': 'Speed limit', onchange: e => set({ speedLimit: Math.max(0, +e.target.value | 0) }) })), row('Files at the same time', 'Lower this on slow connections', select([4, 8, 16, 24, 32].map(n => [String(n), String(n)]), String(s.parallel), v => set({ parallel: +v }), 'Files at the same time')))],
     integrations: () => [h('section.card', h('h2', 'CurseForge'), h('p.dim', 'The key stays on this computer and is sent only to CurseForge.'), row('API key', '', textControl(s.curseforgeKey, v => set({ curseforgeKey: v }), 'Paste your key', 'password')), h('div.acts', btn('Get a key', () => openUrl('https://console.curseforge.com/'), 'link'), btn('Test the key', async () => { const r = await call('search', { source: 'curseforge', kind: 'mod', query: 'jei' }); if (r) toast(`CurseForge works: ${num(r.total)} results.`, 'ok') }, 'check'))),
+      h('section.card', h('h2', 'In Minecraft'), t('badge', 'Show who uses QZI Launcher', 'An icon in front of the name, in the player list and above the head. You see it and others see yours. Works in Minecraft 1.21.11 with Fabric or Vanilla, without a mod. A shortened hash of your Minecraft id is sent to a server while you play, no name and no server. Changes apply at the next start of the game')),
       h('section.card', h('h2', 'Discord'), t('discordStatus', 'Show my status on Discord', 'Friends see your server, singleplayer or that you are in the launcher, with buttons to download the launcher and to join. Servers reached by an IP address are shown as private.'))],
     storage: storageSettings,
     about: () => [h('section.card.aboutapp', h('img', { src: '/icon.png', alt: '', width: 72 }), h('div', h('h2', `QZI Launcher ${S.version}`), h('p.dim', 'Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.')), btn("What's new", changelog)),

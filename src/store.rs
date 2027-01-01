@@ -49,7 +49,7 @@ fn default_settings() -> Value {
         "renderer": "auto", "vsync": true, "wallpaper": "", "wallpaperDim": 55, "libraryView": "grid", "order": [],
         "backupEvery": 7, "backupKeep": 3, "pauseWhilePlaying": true, "experimentalGlass": false, "perfRecord": false,
         "speedLimit": 0, "parallel": 16, "dataDir": "", "onLaunch": "minimize", "reopen": true,
-        "autoUpdate": true, "updateUrl": "", "discordStatus": true,
+        "autoUpdate": true, "updateUrl": "", "discordStatus": true, "badge": true,
         "curseforgeKey": "", "autoBackup": true, "experimental": false,
         "widgets": ["recent", "stats", "news", "updates", "system", "announcements"],
         "wishlist": [], "favoriteMods": [], "activeAccount": "", "collections": []

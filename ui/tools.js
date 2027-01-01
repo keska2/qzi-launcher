@@ -120,8 +120,8 @@ function renderingSettings() {
   }, loading(4))
   const changed = patch => { set(patch); setTimeout(details.reload, 450) }
   return [restart, h('section.card', h('h2', 'Launcher window'), details),
-    h('section.card', h('h2', 'Backend'), row('Preferred backend', 'Automatic uses Vulkan when the graphics card supports it. If a backend does not start, the next one is used.', select([['auto', 'Automatic (Vulkan first)'], ['vulkan', 'Vulkan'], ['d3d11', 'Direct3D 11'], ['software', 'Software rendering']], s.renderer, v => changed({ renderer: v }), 'Preferred backend')),
-      h('p.dim', 'OpenGL is not offered: the Windows web view answers it with software rendering. The backend draws this window only. Minecraft has its own renderer setting in each profile under QZI Boost.')),
+    h('section.card', h('h2', 'Backend'), row('Preferred backend', 'Automatic uses Direct3D 11, which Windows shows with the least work. If a backend does not start, the next one is used.', select([['auto', 'Automatic (Direct3D 11 first)'], ['vulkan', 'Vulkan'], ['d3d11', 'Direct3D 11'], ['software', 'Software rendering']], s.renderer, v => changed({ renderer: v }), 'Preferred backend')),
+      h('p.dim', 'OpenGL is not offered: the Windows web view answers it with software rendering. The backend draws this window only. Minecraft has its own renderer setting in each profile at the top of its page.')),
     h('section.card', h('h2', 'Frames'), row('Maximum interface FPS', 'Automatic follows your monitor, up to 240 Hz and more', select([['0', 'Automatic'], ...[30, 60, 90, 120, 144, 165, 240].map(n => [String(n), `${n} FPS`])], String(s.maxFps), v => set({ maxFps: +v }), 'Maximum interface FPS')),
       row('VSync', 'Without it, animations may tear and use more power', toggle(s.vsync, v => changed({ vsync: v }), 'VSync'))),
     h('section.card', h('h2', 'Something looks wrong?'), row('Safe Mode', 'Restarts the launcher once with software rendering and without animations', btn('Restart in Safe Mode', () => win('restart.safe'), 'shield')))]
@@ -172,18 +172,69 @@ function backupSettings() {
 
 // ── Renderer of Minecraft ──────────────────────────────────────────────────
 
+/** The last known answer for each profile, so changing tabs does not make the switch flicker. */
+const plans = new Map()
+/** Lighter video settings for places with many players. No mods involved. */
+function crowdSwitch(id) {
+  const e = h('div.rend.job')
+  let shown
+  e.sync = () => {
+    const p = profile(id), now = p && [p.crowd === true, !!running(id)].join()
+    if (!p || now === shown) return
+    shown = now
+    const b = h('button', { 'aria-pressed': String(p.crowd === true), disabled: !!running(id), title: 'Render distance 10, simulation distance 5, entity distance 50%, minimal particles, no entity shadows, clouds or biome blend. Lower values of yours stay. Switching off brings your settings back.', onclick: async () => {
+      const on = p.crowd !== true, r = await call('crowd', { id, on })
+      if (r) { Object.assign(p, r, { modCount: p.modCount }); toast(on ? 'Video settings are now light for many players.' : 'Your video settings are back.', 'ok'); shown = null; e.sync() }
+    } }, p.crowd === true ? 'On' : 'Off')
+    fill(e, h('small', 'Crowded servers'), h('div.seg', { role: 'group', 'aria-label': 'Crowded servers' }, b))
+  }
+  e.sync()
+  return e
+}
+/** Sodium or Vulkan with one click, on top of every profile. */
+function rendererSwitch(id) {
+  const e = h('div.rend.job', { hidden: true }), key = `renderer:${id}`
+  let shown, wanted
+  const pick = (r, o) => {
+    if (o.key === r.current || running(id)) return
+    if (o.problems.length) return notAvailable(o)
+    wanted = o.key
+    if (o.disable.length) toast(`${o.disable.map(d => d.name).join(', ')} will be paused, because ${o.key === 'vulkan' ? 'VulkanMod draws the game instead' : 'only one renderer can be active'}. Switch back at any time.`, 'info')
+    track([key], 'renderer.apply', { id, choice: o.key })
+  }
+  e.sync = () => {
+    const r = plans.get(id), gl = r?.options.find(o => o.key === 'opengl'), vk = r?.options.find(o => o.key === 'vulkan')
+    e.hidden = !r || gl.problems.length > 0 && vk.problems.length > 0
+    if (e.hidden) return
+    const t = jobOf(key), busy = t && active(t) ? t : null, mod = cap(gl.renderer || ''), off = !!busy || !!running(id)
+    const at = busy ? wanted : r.current, names = r.native ? [mod ? `${mod} + OpenGL` : 'OpenGL', vk.renderer ? `${mod} + Vulkan` : 'Vulkan'] : [mod || 'OpenGL', 'Vulkan']
+    const note = busy ? (busy.total ? jobText(busy) : 'Switching') : running(id) ? 'Close the game to change it' : r.failed ? 'Vulkan crashed, so OpenGL is active again' : ''
+    const now = JSON.stringify([at, names, note, off, gl.problems, vk.problems, gl.install, vk.install, r.current])
+    if (now === shown) return
+    shown = now
+    fill(e, h('small', 'Renderer'), h('div.seg', { role: 'group', 'aria-label': 'Renderer' }, [gl, vk].map((o, i) => h('button' + (o.problems.length ? '.no' : ''), { 'aria-pressed': String(o.key === at), disabled: off, title: o.problems[0] || o.notes.join(' '), onclick: () => pick(r, o) }, names[i]))), note && h('small', note))
+  }
+  const load = () => rpc('renderer.plan', { id }).then(r => { plans.set(id, r); e.sync() }, () => {})
+  e.sync()
+  load()
+  on('task.end', t => { if (t.profile === id) load() })
+  on('mods.changed', load)
+  return e
+}
+const notAvailable = o => modal(`${o.title} is not available`, h('div.report', o.problems.map(p => h('p.lv-bad', ico('x', 17), h('span', p)))), [{ label: 'Close', kind: 'primary' }])
+
 /** Part of QZI Boost: choose how a profile renders. */
 function rendererCard(id) {
   const box = later(() => rpc('renderer.plan', { id }), r => {
-    const TEXT = { default: 'Mojang\'s own renderer without extra mods', opengl: 'Sodium or Embeddium, the usual choice', vulkan: r.native ? 'Minecraft\'s own Vulkan renderer' : 'VulkanMod draws the game with Vulkan', custom: 'Choose rendering mods yourself' }
+    const TEXT = { default: 'Mojang\'s own renderer without extra mods', opengl: 'Sodium or Embeddium, the usual choice', vulkan: r.native ? 'Minecraft\'s own Vulkan renderer, with Sodium if it exists' : 'VulkanMod draws the game instead of Sodium', custom: 'Choose rendering mods yourself' }
     const choose = o => {
-      if (o.problems.length) return modal(`${o.title} is not available`, h('div.report', o.problems.map(p => h('p.lv-bad', ico('x', 17), h('span', p)))), [{ label: 'Close', kind: 'primary' }])
+      if (o.problems.length) return notAvailable(o)
       modal(`Use ${o.title}?`, h('div.form.report',
         h('p.lv-info', ico('save', 17), h('span', 'Mods and settings are backed up first.')),
         o.install.map(x => h('p.lv-ok', ico('down', 17), h('span', `${x} will be installed.`))),
         o.disable.length > 0 && h('p.lv-warn', ico('pause', 17), h('span', `${o.disable.map(d => d.name).join(', ')} will be disabled, not deleted. They come back when you switch again.`)),
         o.notes.map(n => h('p.lv-info', ico('info', 17), h('span', n))),
-        o.key === 'vulkan' && h('p.lv-info', ico('shield', 17), h('span', 'If the first start crashes, the profile returns to OpenGL by itself.'))), [{ label: 'Cancel' }, { label: `Use ${o.title}`, kind: 'primary', run: () => call('renderer.apply', { id, choice: o.key }).then(x => x !== undefined) }])
+        o.key === 'vulkan' && h('p.lv-info', ico('shield', 17), h('span', 'If the first start crashes, the profile returns to OpenGL by itself.'))), [{ label: 'Cancel' }, { label: `Use ${o.title}`, kind: 'primary', run: () => track([`renderer:${id}`], 'renderer.apply', { id, choice: o.key }).then(x => x !== undefined) }])
     }
     return [h('div.head', h('div', h('h2', 'Renderer'), h('p.dim', `${r.gpu?.name || 'No Vulkan graphics card'}${r.gpu?.api ? ` · Vulkan ${r.gpu.api} · driver ${r.gpu.driver}` : ''}`)), r.current === 'vulkan' && btn('Return to OpenGL', () => call('renderer.revert', { id }).then(x => { if (x !== undefined) { toast('This profile uses OpenGL again.', 'ok'); box.reload(); fire('mods.changed') } }), 'back')),
       r.failed && h('div.issue.warn', ico('warn', 18), h('p', 'Vulkan crashed in this profile, so it was switched back to OpenGL.')),

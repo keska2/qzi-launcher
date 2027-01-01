@@ -78,6 +78,11 @@ pub fn safe_name(name: &str) -> Res<&str> {
     if name.contains(['/', '\\']) { Err("invalid file name".into()) } else { Ok(name) }
 }
 
+/// Whether the file was written less than `secs` seconds ago.
+pub fn younger(path: &Path, secs: u64) -> bool {
+    fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() < secs))
+}
+
 pub fn copy_dir(from: &Path, to: &Path, skip: &dyn Fn(&Path) -> bool) -> Res<()> {
     fs::create_dir_all(to)?;
     for e in fs::read_dir(from)? {

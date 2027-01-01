@@ -279,6 +279,7 @@ function toast(text, kind = 'info', action, stay) {
   notes.length = Math.min(notes.length, 60)
   store.set('notes', notes)
   fire('notes')
+  return { e, close }
 }
 
 let modalDepth = 0

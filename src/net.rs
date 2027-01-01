@@ -104,11 +104,14 @@ fn friendly(e: &ureq::Error) -> Box<dyn std::error::Error + Send + Sync> {
     }
 }
 
+fn cache_file(url: &str) -> PathBuf {
+    store::DATA.join("cache/http").join(sha1_hex(url.as_bytes()) + ".json")
+}
+
 pub fn get_with(url: &str, headers: &[(&str, &str)], ttl: u64) -> Res<Value> {
-    let path = store::DATA.join("cache/http").join(sha1_hex(url.as_bytes()) + ".json");
-    let age = fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+    let path = cache_file(url);
     let read = || fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    if age.is_some_and(|a| a.as_secs() < ttl)
+    if younger(&path, ttl)
         && let Some(v) = read()
     {
         return Ok(v);
@@ -128,6 +131,16 @@ pub fn get_with(url: &str, headers: &[(&str, &str)], ttl: u64) -> Res<Value> {
 
 pub fn get(url: &str, ttl: u64) -> Res<Value> {
     get_with(url, &[], ttl)
+}
+
+/// Answers from the cache whatever its age, so a start never waits for a server. An old copy is renewed for the next time.
+pub fn soon(url: &'static str, ttl: u64) -> Res<Value> {
+    let path = cache_file(url);
+    let Some(v) = fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()) else { return get(url, ttl) };
+    if !younger(&path, ttl) {
+        thread::spawn(move || get(url, ttl).ok());
+    }
+    Ok(v)
 }
 
 pub fn get_text(url: &str) -> Res<String> {
@@ -186,6 +199,8 @@ pub struct Task {
     id: u64,
     title: String,
     profile: String,
+    /// Work in the background that is not shown in the interface
+    quiet: bool,
     work: Work,
     info: Mutex<Info>,
     paused: AtomicBool,
@@ -214,12 +229,21 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Queues work. Two tasks run at once; the rest wait their turn.
 pub fn spawn(title: impl Into<String>, profile: &str, work: impl Fn(&Task) -> Res<Value> + Send + Sync + 'static) -> u64 {
-    let id = NEXT_ID.fetch_add(1, Relaxed);
-    let task = Arc::new(Task {
-        id,
-        title: title.into(),
+    let task = Arc::new(create(title.into(), profile, false, Arc::new(work)));
+    TASKS.lock().unwrap().push(task.clone());
+    emit("task", task.json());
+    let id = task.id;
+    start(task);
+    id
+}
+
+fn create(title: String, profile: &str, quiet: bool, work: Work) -> Task {
+    Task {
+        id: NEXT_ID.fetch_add(1, Relaxed),
+        title,
         profile: profile.into(),
-        work: Arc::new(work),
+        quiet,
+        work,
         info: Mutex::new(Info { state: "queued", step: String::new(), error: String::new(), result: Value::Null, last: (Instant::now(), 0), speed: 0.0 }),
         paused: AtomicBool::new(false),
         held: AtomicBool::new(false),
@@ -229,10 +253,7 @@ pub fn spawn(title: impl Into<String>, profile: &str, work: impl Fn(&Task) -> Re
         files: AtomicUsize::new(0),
         file_total: AtomicUsize::new(0),
         active: Default::default(),
-    });
-    TASKS.lock().unwrap().push(task.clone());
-    start(task);
-    id
+    }
 }
 
 fn start(task: Arc<Task>) {
@@ -363,11 +384,17 @@ impl Task {
         i.state = state;
         i.step = step.into();
         drop(i);
-        emit("task", self.json());
+        self.tell();
     }
 
     pub fn step(&self, step: impl AsRef<str>) {
         self.set("running", step.as_ref());
+    }
+
+    fn tell(&self) {
+        if !self.quiet {
+            emit("task", self.json());
+        }
     }
 
     pub fn json(&self) -> Value {
@@ -436,7 +463,7 @@ impl Task {
         thread::scope(|s| {
             s.spawn(|| {
                 while !finished.load(Relaxed) {
-                    emit("task", self.json());
+                    self.tell();
                     thread::sleep(Duration::from_millis(250));
                 }
             });

@@ -16,7 +16,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{Arc, LazyLock, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
@@ -25,6 +25,8 @@ const NEOFORGE: &str = "https://maven.neoforged.net/releases/net/neoforged/neofo
 const FORGE: &str = "https://maven.minecraftforge.net/net/minecraftforge/forge";
 const DAY: u64 = 86400;
 const NO_WINDOW: u32 = 0x0800_0000;
+/// ABOVE_NORMAL_PRIORITY_CLASS
+const ABOVE_NORMAL: u32 = 0x8000;
 
 // ── Versions ───────────────────────────────────────────────────────────────
 
@@ -111,10 +113,13 @@ pub fn resolve_loader(loader: &str, mc: &str, want: &str) -> Res<String> {
 }
 
 fn version_json(mc: &str) -> Res<Value> {
-    let manifest = net::get(MANIFEST, 600)?;
-    let entry = list(&manifest["versions"]).iter().find(|v| v["id"] == mc).ok_or_else(|| format!("Minecraft {mc} does not exist."))?;
+    let find = |m: Value| list(&m["versions"]).iter().find(|v| v["id"] == mc).cloned();
+    let entry = match find(net::soon(MANIFEST, 600)?) {
+        Some(e) => e,
+        None => find(net::get(MANIFEST, 0)?).ok_or_else(|| format!("Minecraft {mc} does not exist."))?,
+    };
     // The URL contains the hash of the document, so a cached copy never goes stale.
-    net::get(text(entry, "url")?, 365 * DAY)
+    net::get(text(&entry, "url")?, 365 * DAY)
 }
 
 // ── Metadata helpers ───────────────────────────────────────────────────────
@@ -227,11 +232,37 @@ fn maven_job(lib: &Value, rel: &str, path: PathBuf) -> Job {
     }
 }
 
+// ── Checked files ──────────────────────────────────────────────────────────
+
+/// Looking at thousands of game files before every start takes long on slow disks. After a complete check a mark is
+/// trusted for a week. A crash or a repair removes all marks.
+fn mark(name: &str) -> PathBuf {
+    shared().join("checked").join(name)
+}
+
+fn trusted(name: &str, want: &str) -> bool {
+    let m = mark(name);
+    younger(&m, 7 * DAY) && fs::read_to_string(m).is_ok_and(|s| s == want)
+}
+
+fn trust(name: &str, want: &str) {
+    let m = mark(name);
+    fs::create_dir_all(m.parent().unwrap()).and_then(|_| fs::write(m, want)).ok();
+}
+
+fn distrust() {
+    fs::remove_dir_all(shared().join("checked")).ok();
+}
+
 // ── Java ───────────────────────────────────────────────────────────────────
 
 fn install_java(t: &Task, component: &str) -> Res<PathBuf> {
-    let dir = shared().join("runtime").join(component);
-    let all = net::get(RUNTIMES, DAY)?;
+    let dir = shared().join("runtime").join(safe_name(component)?);
+    let (exe, name) = (dir.join("bin/java.exe"), format!("java-{component}"));
+    if exe.exists() && trusted(&name, component) {
+        return Ok(exe);
+    }
+    let all = net::soon(RUNTIMES, DAY)?;
     let manifest = &all["windows-x64"][component][0]["manifest"];
     let files = net::get(text(manifest, "url").map_err(|_| format!("Mojang does not offer {component} for this computer."))?, 365 * DAY)?;
     let mut jobs = Vec::new();
@@ -241,7 +272,8 @@ fn install_java(t: &Task, component: &str) -> Res<PathBuf> {
         }
     }
     t.fetch(jobs)?;
-    Ok(dir.join("bin/java.exe"))
+    trust(&name, component);
+    Ok(exe)
 }
 
 /// Reads the version of a Java installation by asking it.
@@ -280,7 +312,7 @@ fn install_loader(t: &Task, loader: &str, mc: &str, ver: &str, java: &Path, clie
     match loader {
         "vanilla" => Ok(None),
         "fabric" | "quilt" => {
-            let v = net::get(&format!("{}/{}/{}/profile/json", meta_base(loader), encode(mc), encode(ver)), 30 * DAY)?;
+            let v = net::get(&format!("{}/{}/{}/profile/json", meta_base(loader), encode(mc), encode(ver)), 365 * DAY)?;
             Ok(Some(Loader { main: v["mainClass"].as_str().map(Into::into), args: v["arguments"].clone(), legacy_args: None, libs: list(&v["libraries"]).to_vec() }))
         }
         _ => install_forge(t, loader, mc, ver, java, client).map(Some),
@@ -319,9 +351,14 @@ fn install_forge(t: &Task, loader: &str, mc: &str, ver: &str, java: &Path, clien
 
     let version: Value = serde_json::from_str(&zip_text(&mut z, text(&profile, "json")?.trim_start_matches('/'))?)?;
     drop(z);
-    extract(&installer, "maven/", &libs_dir, &|_| true)?;
     let marker = work.join("done.json");
-    if store::read_json(&marker).is_none() {
+    let fresh = store::read_json(&marker).is_none();
+    // Files without an address exist only inside the installer.
+    let local = |l: &Value| Some(&l["downloads"]["artifact"]).filter(|a| a["url"] == "").and_then(|a| a["path"].as_str()).map(|p| libs_dir.join(p));
+    if fresh || list(&version["libraries"]).iter().filter_map(local).any(|p| !p.exists()) {
+        extract(&installer, "maven/", &libs_dir, &|_| true)?;
+    }
+    if fresh {
         t.step(format!("Preparing {loader} {ver}"));
         extract(&installer, "data/", &work.join("data"), &|_| true)?;
         let mut jobs = Vec::new();
@@ -447,7 +484,8 @@ fn prepare(t: &Task, id: &str) -> Res<Ready> {
         jobs.push(Job::mojang(&f, assets.join("log_configs").join(safe_name(text(&f, "id")?)?))?);
     }
     t.fetch(vec![Job::mojang(&meta["assetIndex"], index_path.clone())?])?;
-    let index: Value = serde_json::from_slice(&fs::read(index_path)?)?;
+    let (known, sum) = (format!("assets-{index_id}"), text(&meta["assetIndex"], "sha1")?);
+    let index = if trusted(&known, sum) { json!({"objects": {}}) } else { serde_json::from_slice(&fs::read(index_path)?)? };
     let objects = index["objects"].as_object().ok_or("The asset index is empty.")?;
     let object = |hash: &str| assets.join("objects").join(&hash[..2]).join(hash);
     for a in objects.values() {
@@ -477,6 +515,8 @@ fn prepare(t: &Task, id: &str) -> Res<Ready> {
                 fs::copy(object(text(a, "hash")?), to)?;
             }
         }
+    } else if !objects.is_empty() {
+        trust(&known, sum);
     }
     let natives = shared().join("natives").join(&mc);
     fs::create_dir_all(&natives)?;
@@ -501,50 +541,65 @@ pub fn install(id: &str) -> Res<Value> {
 pub fn repair(id: &str, only_libraries: bool) -> Res<Value> {
     store::ensure_stopped(id)?;
     let p = store::profile(id)?;
-    let (mc, ver) = (text(&p, "mc")?.to_string(), format!("{}-{}", text(&p, "loader")?, p["loaderVersion"].as_str().unwrap_or("")));
     let id = id.to_string();
     Ok(json!(net::spawn(format!("Repair {}", text(&p, "name")?), &id.clone(), move |t| {
-        t.step("Verifying files");
-        let meta = version_json(&mc)?;
-        let mut jobs = Vec::new();
-        library_jobs(list(&meta["libraries"]), &mut jobs, &mut Vec::new())?;
-        jobs.push(Job::mojang(&meta["downloads"]["client"], shared().join("versions").join(&mc).join(format!("{mc}.jar")))?);
-        let mut bad = 0;
-        let mut verify = |path: &Path, want: &str| {
-            if path.exists() && (only_libraries || !sha1_file(path).is_ok_and(|h| h == want)) {
-                bad += 1;
-                fs::remove_file(path).ok();
-            }
-        };
-        for j in &jobs {
-            t.check()?;
-            verify(&j.path, j.sha1.as_deref().unwrap_or(""));
-        }
-        if !only_libraries {
-            let index = store::read_json(&shared().join("assets/indexes").join(format!("{}.json", text(&meta["assetIndex"], "id")?))).unwrap_or_default();
-            for a in index["objects"].as_object().into_iter().flat_map(|o| o.values()) {
-                t.check()?;
-                let h = a["hash"].as_str().filter(|h| h.len() == 40).unwrap_or("0000000000000000000000000000000000000000");
-                verify(&shared().join("assets/objects").join(&h[..2]).join(h), h);
-            }
-        }
-        fs::remove_dir_all(shared().join("natives").join(&mc)).ok();
-        fs::remove_dir_all(shared().join("loaders").join(safe_name(&ver)?)).ok();
+        let bad = verify(t, &id, only_libraries)?;
         prepare(t, &id)?;
         Ok(json!({"repaired": bad}))
     })))
 }
 
-struct Running {
-    child: Arc<Mutex<Child>>,
-    started: u64,
-    /// Closed with the Stop button, so it is not a crash.
-    stopped: bool,
+/// Removes every damaged file, so the next preparation downloads it again.
+fn verify(t: &Task, id: &str, only_libraries: bool) -> Res<usize> {
+    let p = store::profile(id)?;
+    let (mc, ver) = (text(&p, "mc")?.to_string(), format!("{}-{}", text(&p, "loader")?, p["loaderVersion"].as_str().unwrap_or("")));
+    t.step("Verifying files");
+    distrust();
+    let meta = version_json(&mc)?;
+    let mut jobs = Vec::new();
+    library_jobs(list(&meta["libraries"]), &mut jobs, &mut Vec::new())?;
+    jobs.push(Job::mojang(&meta["downloads"]["client"], shared().join("versions").join(&mc).join(format!("{mc}.jar")))?);
+    let mut bad = 0;
+    let mut verify = |path: &Path, want: &str| {
+        if path.exists() && (only_libraries || !sha1_file(path).is_ok_and(|h| h == want)) {
+            bad += 1;
+            fs::remove_file(path).ok();
+        }
+    };
+    for j in &jobs {
+        t.check()?;
+        verify(&j.path, j.sha1.as_deref().unwrap_or(""));
+    }
+    if !only_libraries {
+        let index = store::read_json(&shared().join("assets/indexes").join(format!("{}.json", text(&meta["assetIndex"], "id")?))).unwrap_or_default();
+        for a in index["objects"].as_object().into_iter().flat_map(|o| o.values()) {
+            t.check()?;
+            let h = a["hash"].as_str().filter(|h| h.len() == 40).unwrap_or("0000000000000000000000000000000000000000");
+            verify(&shared().join("assets/objects").join(&h[..2]).join(h), h);
+        }
+    }
+    fs::remove_dir_all(shared().join("natives").join(&mc)).ok();
+    fs::remove_dir_all(shared().join("loaders").join(safe_name(&ver)?)).ok();
+    Ok(bad)
 }
 
-static RUNNING: LazyLock<Mutex<HashMap<String, Running>>> = LazyLock::new(Default::default);
+pub struct Running {
+    pub child: Arc<Mutex<Child>>,
+    pub pid: u32,
+    pub started: u64,
+    /// Closed with the Stop button, so it is not a crash.
+    pub stopped: bool,
+}
+
+pub static RUNNING: LazyLock<Mutex<HashMap<String, Running>>> = LazyLock::new(Default::default);
+/// The profile whose console is open. Other output is only kept, because sending it slows the interface down.
+static WATCHED: Mutex<String> = Mutex::new(String::new());
 static LOGS: LazyLock<Mutex<HashMap<String, VecDeque<Value>>>> = LazyLock::new(Default::default);
 const LOG_LINES: usize = 20_000;
+
+/// More Java arguments for the measurement in main.rs.
+#[cfg(test)]
+pub static EXTRA: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 pub fn is_running(id: &str) -> bool {
     RUNNING.lock().unwrap().contains_key(id)
@@ -555,7 +610,7 @@ pub fn running() -> Value {
 }
 
 pub fn pids() -> Vec<u32> {
-    RUNNING.lock().unwrap().values().map(|r| r.child.lock().unwrap().id()).collect()
+    RUNNING.lock().unwrap().values().map(|r| r.pid).collect()
 }
 
 pub fn stop(id: &str) -> Res<Value> {
@@ -567,7 +622,14 @@ pub fn stop(id: &str) -> Res<Value> {
 }
 
 pub fn console(id: &str) -> Value {
-    LOGS.lock().unwrap().get(id).map_or(json!([]), |l| l.iter().cloned().collect())
+    let logs = LOGS.lock().unwrap();
+    *WATCHED.lock().unwrap() = id.into();
+    logs.get(id).map_or(json!([]), |l| l.iter().cloned().collect())
+}
+
+pub fn leave_console() -> Value {
+    WATCHED.lock().unwrap().clear();
+    Value::Null
 }
 
 pub fn clear_console(id: &str) -> Value {
@@ -618,22 +680,69 @@ pub fn launch(id: &str, server: Option<String>, safe: bool) -> Res<Value> {
     if !safe && let Some(note) = crate::graphics::before_start(id)? {
         emit("notice", json!(note));
     }
-    let id = id.to_string();
+    let (id, begun) = (id.to_string(), Instant::now());
     Ok(json!(net::spawn(format!("Launch {name}{}", if safe { " in Safe Mode" } else { "" }), &id.clone(), move |t| {
         if is_running(&id) {
             return Err("This profile is already running.".into());
         }
-        t.step("Signing in");
-        let account = auth::session()?;
         // Mojang requires a signed-in owner of the game before it starts. Only the test build may use the official demo.
+        if !auth::signed_in() && !cfg!(test) {
+            return Err("Sign in with Microsoft to play.".into());
+        }
+        let warm = id.clone();
+        thread::spawn(move || crate::ready::warm(&warm));
+        if store::profile(&id)?["heal"]["verify"] == true {
+            verify(t, &id, false)?;
+            store::update_profile(&id, |p| p["heal"]["verify"] = json!(false))?;
+        }
+        if !safe {
+            crate::tune::apply_crowd(&id)?;
+        }
+        // Both mostly wait for other computers. A first installation is long, so there the sign-in must work before it.
+        let (account, ready) = if store::profile(&id)?["installed"] == true {
+            thread::scope(|s| {
+                let account = s.spawn(auth::session);
+                let ready = prepare(t, &id);
+                t.step("Signing in");
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((account.join().unwrap_or_else(|_| Err("Internal error.".into()))?, ready?))
+            })?
+        } else {
+            t.step("Signing in");
+            (auth::session()?, prepare(t, &id)?)
+        };
         if account.is_none() && !cfg!(test) {
             return Err("Sign in with Microsoft to play.".into());
         }
-        let ready = prepare(t, &id)?;
+        t.check()?;
         t.step("Starting the game");
         start_game(&id, ready, account, server.as_deref(), safe)?;
+        push_log(&id, vec![line("INFO", &format!("QZI Launcher: Minecraft was started {:.1} s after Play", begun.elapsed().as_secs_f32()))]);
         Ok(json!({"launched": id}))
     })))
+}
+
+/// Heap in MB for the next start.
+pub fn memory_of(id: &str) -> Res<u64> {
+    let (p, s) = (store::profile(id)?, store::settings());
+    let total = crate::system::total_ram_mb();
+    let modded = p["loader"] != "vanilla" && p["modCount"].as_u64().unwrap_or_else(|| list(&p["content"]).len() as u64) > 60;
+    Ok(match p["ram"].as_u64().filter(|v| *v > 0).or(s["ram"].as_u64()).unwrap_or(0) {
+        0 => p["heal"]["ram"].as_u64().unwrap_or_else(|| auto_ram(total, modded)),
+        n => n.clamp(512, total),
+    })
+}
+
+/// The player can see the game from now on.
+fn shown(id: &str, mc: &str) -> Res<()> {
+    let (pid, started) = RUNNING.lock().unwrap().get(id).map(|r| (r.pid, r.started)).ok_or("The game closed.")?;
+    let p = store::update_profile(id, |p| p["lastPlayed"] = json!(started))?;
+    crate::discord::started(id, if mc.is_empty() { text(&p, "mc")? } else { mc }, pid);
+    emit("running", running());
+    crate::window_event("launched");
+    if store::settings()["pauseWhilePlaying"] == true {
+        net::hold(true);
+    }
+    Ok(())
 }
 
 fn start_game(id: &str, r: Ready, account: Option<auth::Session>, server: Option<&str>, safe: bool) -> Res<()> {
@@ -651,11 +760,16 @@ fn start_game(id: &str, r: Ready, account: Option<auth::Session>, server: Option
         fs::write(game.join("options.txt"), o.lines().filter(keep).collect::<Vec<_>>().join("\n") + "\n")?;
     }
     let pick = |k: &str| p[k].as_u64().filter(|v| *v > 0).or(s[k].as_u64()).unwrap_or(0);
-    let modded = p["loader"] != "vanilla" && p["modCount"].as_u64().unwrap_or_else(|| list(&p["content"]).len() as u64) > 60;
-    let ram = match pick("ram") {
-        0 => auto_ram(crate::system::total_ram_mb(), modded),
-        n => n.clamp(512, crate::system::total_ram_mb()),
-    };
+    let heal = &p["heal"];
+    // Java ends at once when Windows cannot promise the whole heap. A smaller one still starts.
+    let ram = memory_of(id)?;
+    let ram = ram.min(crate::system::commit_left().saturating_sub(1024).max(1024));
+    let full = !safe && (p["fullscreen"].as_bool().or(s["fullscreen"].as_bool()) == Some(true));
+    if !safe && p["wantsFullscreen"] == true {
+        // An earlier 1.1.0 switched fullscreen off for a game in the background.
+        set_options(id, &[("fullscreen".into(), "true".into())])?;
+        store::update_profile(id, |p| p["wantsFullscreen"] = json!(false))?;
+    }
     let str_of = |p: &Path| p.to_string_lossy().into_owned();
     let acc = |f: fn(&auth::Session) -> &str, d: &str| account.as_ref().map_or(d.to_string(), |a| f(a).to_string());
     let (uuid, token) = (acc(|a| &a.uuid, "00000000000000000000000000000000"), acc(|a| &a.token, "0"));
@@ -695,17 +809,23 @@ fn start_game(id: &str, r: Ready, account: Option<auth::Session>, server: Option
     }
 
     let mut cmd = Command::new(r.java.with_file_name("javaw.exe"));
-    cmd.current_dir(&game).creation_flags(NO_WINDOW);
-    // G1 settings used by the official launcher. No other "FPS booster" flags: they do not help.
+    // A little more than other programs, so a busy computer does not make the game stutter.
+    cmd.current_dir(&game).creation_flags(NO_WINDOW | if heal["plain"] == true { 0 } else { ABOVE_NORMAL });
+    // Settings used by the official launcher. Measured on a real profile: class data sharing, a larger -Xms and priority do not shorten the start.
     cmd.args([format!("-Xmx{ram}M"), format!("-Xms{}M", ram.min(1024))]);
     let own = p["jvmArgs"].as_str().filter(|a| !a.trim().is_empty()).or(s["jvmArgs"].as_str()).unwrap_or("");
+    let own = if heal["badArgs"] == own { "" } else { own };
     // Java refuses to start with two garbage collectors, so the player's choice replaces ours.
     let gc = split_args(own).iter().any(|a| a.starts_with("-XX:+Use") && a.ends_with("GC"));
     cmd.arg("-XX:+UnlockExperimentalVMOptions");
-    if !gc {
+    // From 26.1 on Mojang starts the game with ZGC, whose pauses stay below a millisecond. It needs some spare memory.
+    let zgc = heal["plain"] != true && ram >= 3072 && args["default-user-jvm"].to_string().contains("-XX:+UseZGC");
+    if !gc && zgc {
+        cmd.args(["-XX:+UseZGC", "-XX:+UseStringDeduplication"]);
+    } else if !gc {
         cmd.args(["-XX:+UseG1GC", "-XX:G1NewSizePercent=20", "-XX:G1ReservePercent=20", "-XX:MaxGCPauseMillis=50", "-XX:G1HeapRegionSize=32M"]);
     }
-    if r.meta["javaVersion"]["majorVersion"].as_u64() >= Some(25) && p["javaPath"] == "" && s["javaPath"] == "" {
+    if r.meta["javaVersion"]["majorVersion"].as_u64() >= Some(25) && p["javaPath"] == "" && s["javaPath"] == "" && heal["plain"] != true {
         cmd.arg("-XX:+UseCompactObjectHeaders");
     }
     // Versions without the fixed Log4j need Mojang's safe logging configuration.
@@ -726,7 +846,13 @@ fn start_game(id: &str, r: Ready, account: Option<auth::Session>, server: Option
     if let Some(l) = l {
         cmd.args(expand(&l.args["jvm"], &features, &vars));
     }
+    // After a crash of Java itself the next start goes without everything that is not needed.
+    if !safe && heal["plain"] != true {
+        cmd.args(crate::badge::args(mc, p["loader"].as_str().unwrap_or(""), &uuid));
+    }
     cmd.args(split_args(own));
+    #[cfg(test)]
+    cmd.args(EXTRA.lock().unwrap().iter());
     cmd.arg(l.and_then(|l| l.main.as_deref()).or(r.meta["mainClass"].as_str()).ok_or("missing main class")?);
     match l.and_then(|l| l.legacy_args.as_deref()).or(r.meta["minecraftArguments"].as_str()) {
         Some(a) => {
@@ -744,7 +870,7 @@ fn start_game(id: &str, r: Ready, account: Option<auth::Session>, server: Option
         let (host, port) = crate::servers::parse_address(sv)?;
         cmd.args(["--server", &host, "--port", &port.to_string()]);
     }
-    if !safe && p["fullscreen"].as_bool().or(s["fullscreen"].as_bool()) == Some(true) {
+    if full {
         cmd.arg("--fullscreen");
     } else {
         cmd.args(["--width", &pick("width").max(320).to_string(), "--height", &pick("height").max(240).to_string()]);
@@ -754,21 +880,19 @@ fn start_game(id: &str, r: Ready, account: Option<auth::Session>, server: Option
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     LOGS.lock().unwrap().insert(id.into(), VecDeque::new());
     push_log(id, vec![line("INFO", &format!("QZI Launcher: Minecraft {mc}, {} MB memory, {} mod loader", ram, p["loader"].as_str().unwrap_or("no")))]);
-    crate::discord::started(id, mc, child.id());
+    crate::ready::remember(id, &r.java, &r.classpath);
+    let pid = child.id();
     let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
     for (stream, xml) in [(Box::new(out) as Box<dyn Read + Send>, xml), (Box::new(err), false)] {
         let (id, secret) = (id.to_string(), token.clone());
         thread::spawn(move || read_log(&id, stream, xml, &secret));
     }
     let child = Arc::new(Mutex::new(child));
-    RUNNING.lock().unwrap().insert(id.into(), Running { child: child.clone(), started, stopped: false });
-    store::update_profile(id, |p| p["lastPlayed"] = json!(started))?;
-    emit("running", running());
-    crate::window_event("launched");
-    if s["pauseWhilePlaying"] == true {
-        net::hold(true);
-    }
-    let (id, name) = (id.to_string(), text(&p, "name")?.to_string());
+    RUNNING.lock().unwrap().insert(id.into(), Running { child: child.clone(), pid, started, stopped: false });
+    crate::ready::restore_sound(pid);
+    shown(id, mc)?;
+    let (id, name, own) = (id.to_string(), text(&p, "name")?.to_string(), own.to_string());
+    let fixed = pick("ram") > 0;
     thread::spawn(move || {
         let status = loop {
             if let Ok(Some(st)) = child.lock().unwrap().try_wait() {
@@ -776,16 +900,33 @@ fn start_game(id: &str, r: Ready, account: Option<auth::Session>, server: Option
             }
             thread::sleep(Duration::from_millis(500));
         };
-        crate::discord::closed(&id);
         thread::sleep(Duration::from_millis(400));
-        let stopped = RUNNING.lock().unwrap().remove(&id).is_some_and(|r| r.stopped);
+        let (started, stopped) = {
+            let mut all = RUNNING.lock().unwrap();
+            let Some(r) = all.remove(&id) else { return };
+            (r.started, r.stopped)
+        };
+        crate::discord::closed(&id);
         store::update_profile(&id, |p| p["playtime"] = json!(p["playtime"].as_u64().unwrap_or(0) + now().saturating_sub(started))).ok();
-        let new_report = diag::latest_crash(&id).is_some_and(|(_, at)| at >= started);
+        let report = diag::latest_crash(&id).filter(|(_, at)| *at >= started);
+        let native = report.as_ref().is_some_and(|(p, _)| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("hs_err")));
+        let report = report.map(|(p, _)| String::from_utf8_lossy(&fs::read(p).unwrap_or_default()).into_owned());
+        let closing = report.as_deref().is_some_and(crate::tune::only_closing);
         push_log(&id, vec![line("INFO", &format!("QZI Launcher: the game closed ({status})"))]);
         emit("running", running());
-        let crashed = !stopped && (!status.success() || new_report);
+        let crashed = !stopped && !closing && (!status.success() || report.is_some());
+        if closing {
+            push_log(&id, vec![line("WARN", "QZI Launcher: a mod kept the game from closing, so Minecraft ended itself. This is not a crash of your world")]);
+        }
         let recovered = if safe { None } else { crate::graphics::after_exit(&id, crashed, now().saturating_sub(started)) };
         if crashed {
+            distrust();
+            let text = LOGS.lock().unwrap().get(&id).into_iter().flatten().filter_map(|l| l["t"].as_str()).collect::<Vec<_>>().join("\n") + report.as_deref().unwrap_or("");
+            let cure = if safe || recovered.is_some() { None } else { crate::tune::cure(&text, native, ram, fixed, crate::system::total_ram_mb(), &own) };
+            let recovered = recovered.or(cure.map(|(key, value, why)| {
+                store::update_profile(&id, |p| p["heal"][key] = value).ok();
+                why
+            }));
             emit("crash", json!({"id": id, "name": name, "code": status.code(), "recovered": recovered, "safe": safe}));
         }
         if RUNNING.lock().unwrap().is_empty() {
@@ -803,14 +944,17 @@ fn line(level: &str, text: &str) -> Value {
 }
 
 fn push_log(id: &str, lines: Vec<Value>) {
-    {
+    let watched = {
         let mut logs = LOGS.lock().unwrap();
         let log = logs.entry(id.into()).or_default();
         log.extend(lines.iter().cloned());
         let extra = log.len().saturating_sub(LOG_LINES);
         log.drain(..extra);
+        *WATCHED.lock().unwrap() == id
+    };
+    if watched {
+        emit("log", json!({"id": id, "lines": lines}));
     }
-    emit("log", json!({"id": id, "lines": lines}));
 }
 
 pub fn level_of(s: &str, previous: &str) -> &'static str {
@@ -930,6 +1074,15 @@ mod tests {
         assert_eq!(auto_ram(16384, false), 4096);
         assert_eq!(auto_ram(4096, true), 2048);
         assert_eq!(split_args(r#"-Da="x y"  -Xss1M"#), ["-Da=x y", "-Xss1M"]);
+    }
+
+    #[test]
+    fn marks_belong_to_one_index() {
+        trust("test-mark", "a");
+        assert!(trusted("test-mark", "a"));
+        assert!(!trusted("test-mark", "b") && !trusted("test-other", "a"));
+        distrust();
+        assert!(!trusted("test-mark", "a"));
     }
 
     #[test]

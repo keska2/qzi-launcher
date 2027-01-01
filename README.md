@@ -19,6 +19,8 @@
 - Import of your own profiles from Modrinth App, Prism Launcher, MultiMC, CurseForge App, Minecraft Launcher, ATLauncher, GDLauncher, FTB App and Lunar Client
 - Backups and crash diagnosis
 - Performance presets based on open-source mods, and a renderer choice for every profile
+- An icon in Minecraft next to the names of players who use the launcher, without a mod. It can be switched off
+- One switch for lighter video settings on crowded servers
 - Discord status, which can be switched off
 
 ## Install
@@ -33,7 +35,7 @@ You need Windows 10 or 11, the Microsoft Edge WebView2 Runtime (the installer of
 GitHub shows the SHA-256 checksum next to each file in a release. To check your download, run this in PowerShell and compare:
 
 ```powershell
-Get-FileHash .\QZI-Launcher-Setup-1.0.0.exe
+Get-FileHash .\QZI-Launcher-Setup-1.1.0.exe
 ```
 
 ## Updates and your files
@@ -48,6 +50,7 @@ Settings are in `%USERPROFILE%\.qzi-minecraft`. Profiles, worlds and game files 
 - Sign-in happens on the Microsoft website in your browser (OAuth with PKCE). The launcher never sees your password.
 - The refresh token is kept in the Windows Credential Manager. Access tokens are kept only in memory, passed to the game when it starts and hidden in logs.
 - Tokens are sent only to Microsoft, Xbox and Minecraft services. The launcher collects no analytics.
+- The icon next to player names needs a small server of ours. While you play, it gets a shortened hash of your player ID, but no name and not the server you play on. Anyone who knows your player ID can check whether you are playing through the launcher. Switch it off in Settings > Integrations. See the [privacy policy](https://qzilauncher.netlify.app/privacy.html).
 - Game files are downloaded from Mojang's servers and checked. The launcher does not redistribute them.
 
 ## Help
@@ -69,9 +72,10 @@ Test with `cargo test --release`. `tests::rpc` and `tests::web` in `src/main.rs`
 | --- | --- | --- |
 | Microsoft sign-in | Once, by the publisher: Azure app registration (personal accounts, desktop redirect `http://localhost`), then approval at https://aka.ms/mce-reviewappid | `CLIENT_ID` in `src/auth.rs` |
 | CurseForge | https://console.curseforge.com | API key |
+| Icon next to player names | Once, by the publisher: https://dash.cloudflare.com, then `npm install` and `npx wrangler deploy` in `online` | `ONLINE` in `src/badge.rs` |
 | Discord status | Once, by the publisher: https://discord.com/developers/applications | `APP`, `INVITE` and `SITE` in `src/discord.rs` |
 
-Never publish a build that contains a CurseForge key. If you publish a changed version, register your own Microsoft and Discord applications and use their IDs.
+Never publish a build that contains a CurseForge key. If you publish a changed version, register your own Microsoft and Discord applications and use their IDs, and run your own copy of the server in `online`.
 
 ## Release
 
@@ -88,13 +92,17 @@ To use another host, set Settings > Updates > Update address to the HTTPS addres
 - `src/mods.rs` mod manager and QZI Boost
 - `src/packs.rs` modpacks, export and backups, `src/launchers.rs` QZI Import
 - `src/render.rs` backend of the launcher window (Vulkan, Direct3D 11, software), `src/graphics.rs` renderer of Minecraft per profile, `src/perf.rs` measurements
+- `src/ready.rs` reading files ahead, `src/tune.rs` cures after crashes and settings for crowded servers
+- `src/badge.rs` the QZI icon next to player names: `ingame` is the Java agent started with Minecraft (`ingame/build.sh`), `online` the Cloudflare Worker that knows who is playing
 - `src/discord.rs` Discord status and `qzi-launcher://join/` links
 - `src/diag.rs` diagnostics, `src/auth.rs` accounts and skins, `src/servers.rs` servers, `src/system.rs` hardware, storage and updates
 - `ui` interface (`app.js` core and motion, `library.js` library and import, `tools.js` performance and settings, `pages.js` the rest), `installer` setup program, `tools/icon.py` icon and Windows resources
 
 ## Rendering
 
-The window is drawn by WebView2 through ANGLE. The launcher asks the graphics driver for Vulkan in a separate process, starts WebView2 with ANGLE's Vulkan backend and then checks which driver really draws. A backend that fails is skipped until the driver changes. `--safe-mode` starts with software rendering and without animations. Windows may still use DirectComposition to put the finished frame on the screen.
+The window is drawn by WebView2 through ANGLE. Automatic takes Direct3D 11 first, because Chromium can use the DirectComposition path of Windows only with it, then Vulkan, then software. Vulkan can be chosen in the settings; the launcher then asks the graphics driver for it in a separate process and checks which driver really draws. A backend that fails is skipped until the driver changes. `--safe-mode` starts with software rendering and without animations.
+
+Minecraft's own renderer is chosen for each profile: at the top of the profile page or in QZI Boost. Before Minecraft 26.2 Vulkan means VulkanMod, which replaces Sodium. From 26.2 the game has its own Vulkan renderer and Sodium stays.
 
 ## License
 

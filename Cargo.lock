@@ -2301,7 +2301,7 @@ dependencies = [
 
 [[package]]
 name = "qzi-minecraft"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "keyring",
  "rfd",
@@ -2311,6 +2311,7 @@ dependencies = [
  "tao",
  "toml",
  "ureq",
+ "windows",
  "windows-sys 0.101.0",
  "wry",
  "zip",

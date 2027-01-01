@@ -118,7 +118,7 @@ pub fn remove(uuid: &str) -> Res<Value> {
 
 // ── Sign-in ────────────────────────────────────────────────────────────────
 
-fn random() -> Res<[u8; 32]> {
+pub fn random() -> Res<[u8; 32]> {
     let mut b = [0; 32];
     // SAFETY: Windows writes exactly the given number of bytes into the buffer.
     let status = unsafe { BCryptGenRandom(std::ptr::null_mut(), b.as_mut_ptr(), b.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
@@ -256,12 +256,21 @@ fn remember(s: &Session, p: &Value) -> Res<()> {
     save(&l)
 }
 
+fn active() -> Option<String> {
+    let uuid = store::settings()["activeAccount"].as_str().unwrap_or("").to_string();
+    load().iter().any(|a| a["uuid"] == uuid.as_str()).then_some(uuid)
+}
+
+pub fn signed_in() -> bool {
+    active().is_some()
+}
+
 /// The active account with a valid token. None means nobody signed in.
 pub fn session() -> Res<Option<Session>> {
-    let uuid = store::settings()["activeAccount"].as_str().unwrap_or("").to_string();
-    if uuid.is_empty() || !load().iter().any(|a| a["uuid"] == uuid.as_str()) {
-        return Ok(None);
-    }
+    let Some(uuid) = active() else { return Ok(None) };
+    // The launcher renews the token at its start, so Play may have to wait for that instead of asking a second time.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = SESSIONS.lock().unwrap().get(&uuid).filter(|s| s.expires > now()) {
         return Ok(Some(s.clone()));
     }
